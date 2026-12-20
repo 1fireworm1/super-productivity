@@ -24,6 +24,7 @@ import { TODAY_TAG } from '../../tag/tag.const';
 import { TaskTimeSyncService } from '../../tasks/task-time-sync.service';
 import { selectConfigFeatureState } from '../../config/store/global-config.reducer';
 import { GlobalConfigState } from '../../config/global-config.model';
+import { findSpringForwardSunday } from '../../tasks/dst.test-helper';
 import { getRepeatableTaskId } from '../get-repeatable-task-id.util';
 
 describe('TaskRepeatCleanupEffects', () => {
@@ -529,7 +530,143 @@ describe('TaskRepeatCleanupEffects', () => {
       sub.unsubscribe();
     }));
 
+    describe('DST boundaries (#12038)', () => {
+      const hourMs = 60 * 60 * 1000;
+      const clockString = (hour: number, minute: number): string =>
+        `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+      const checkCleanup = (
+        dayStart: string | number,
+        startTime: string,
+        now: Date,
+        candidate: Date,
+        moved?: Date,
+      ): string[] => {
+        jasmine.clock().mockDate(now);
+        const realDate = new DateService();
+        realDate.setStartOfNextDayDiff(dayStart);
+        startOfNextDayDiffMs = realDate.getStartOfNextDayDiffMs();
+        spyOn(TestBed.inject(DateService), 'todayStr').and.callFake(() =>
+          realDate.todayStr(),
+        );
+
+        repeatCfgs$.next([
+          skipOverdueCfg('cfg-dst', '', { title: 'Water plants', startTime }),
+        ]);
+        const occurrence = (id: string, dueWithTime: number, created: number): Task => ({
+          ...DEFAULT_TASK,
+          id,
+          title: 'Water plants',
+          projectId: 'p1',
+          repeatCfgId: 'cfg-dst',
+          created,
+          dueDay: undefined,
+          dueWithTime,
+        });
+        const nextDue = new Date(candidate);
+        nextDue.setDate(nextDue.getDate() + 1);
+        const hoursBeforeDue = (hours: number): number => {
+          const duration = hours * hourMs;
+          return +candidate - duration;
+        };
+        const current = occurrence('untouched', +candidate, hoursBeforeDue(16));
+        const next = occurrence('newest', +nextDue, hoursBeforeDue(2));
+        const previous = moved ? [occurrence('moved', +moved, hoursBeforeDue(36))] : [];
+        repeatableTasks$.next([...previous, current, next].map(wrapWithSubTasks));
+        const sub = effects.cleanupDuplicateRepeatInstances$.subscribe();
+        tick(3001);
+        sub.unsubscribe();
+        return getDispatchedDeleteIds();
+      };
+
+      for (const onTransition of [false, true]) {
+        it(`reaps only the unchanged overdue instance just after day start on ${onTransition ? 'the spring-forward day' : 'an ordinary day'}`, fakeAsync(() => {
+          const transition = findSpringForwardSunday(2026);
+          if (!transition) {
+            pending('This timezone has no spring-forward transition');
+            return;
+          }
+          const { sunday, missingHour } = transition;
+          const dayStart = missingHour + 2;
+          const due = new Date(sunday);
+          if (!onTransition) due.setDate(due.getDate() + 7);
+          due.setHours(dayStart, 30);
+          const monday = new Date(due);
+          monday.setDate(monday.getDate() + 1);
+          monday.setHours(12);
+          expect(
+            checkCleanup(
+              dayStart,
+              clockString(dayStart, 30),
+              monday,
+              due,
+              new Date(+due + hourMs),
+            ),
+          ).toEqual(['untouched']);
+        }));
+      }
+
+      it('reaps the normalized skipped-hour slot but keeps a manually moved instance', fakeAsync(() => {
+        const transition = findSpringForwardSunday(2026);
+        if (!transition) {
+          pending('This timezone has no spring-forward transition');
+          return;
+        }
+        const { sunday, missingHour } = transition;
+        const due = new Date(sunday);
+        due.setHours(missingHour, 30);
+        const midday = new Date(sunday);
+        midday.setHours(12);
+        const moved = new Date(due);
+        moved.setMinutes(45);
+        expect(
+          checkCleanup(missingHour + 1, clockString(missingHour, 30), midday, due, moved),
+        ).toEqual(['untouched']);
+      }));
+
+      it('keeps a normalized skipped-hour occurrence that is still in the future', fakeAsync(() => {
+        const transition = findSpringForwardSunday(2026);
+        if (!transition) {
+          pending('This timezone has no spring-forward transition');
+          return;
+        }
+        const { sunday, missingHour } = transition;
+        const due = new Date(sunday);
+        due.setHours(missingHour, 59);
+        const now = new Date(sunday);
+        now.setHours(missingHour + 1, 15);
+        expect(
+          checkCleanup(
+            clockString(missingHour + 1, 10),
+            clockString(missingHour, 59),
+            now,
+            due,
+          ),
+        ).toEqual([]);
+      }));
+
+      for (const minute of [5, 45]) {
+        it(`keeps the current logical day's ${clockString(3, minute)} occurrence before fall-back day start`, fakeAsync(() => {
+          const day = new Date(2026, 0, 1);
+          for (; day.getFullYear() === 2026; day.setDate(day.getDate() + 1)) {
+            const nextDay = new Date(day);
+            nextDay.setDate(day.getDate() + 1);
+            if (+nextDay - +day > DAY_MS) break;
+          }
+          if (day.getFullYear() !== 2026) {
+            pending('This timezone has no fall-back transition');
+            return;
+          }
+          const now = new Date(day);
+          now.setHours(3, 15);
+          const due = new Date(day);
+          due.setHours(3, minute);
+          expect(checkCleanup(4, clockString(3, minute), now, due)).toEqual([]);
+        }));
+      }
+    });
+
     it('deletes late-night overdue instances placed after the day boundary (#3378)', fakeAsync(() => {
+      jasmine.clock().mockDate(new Date(todayMs));
       startOfNextDayDiffMs = 5 * 60 * 60 * 1000;
       repeatCfgs$.next([
         skipOverdueCfg('cfg-late-night', '', {

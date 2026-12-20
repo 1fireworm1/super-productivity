@@ -19,7 +19,11 @@ import { Log } from '../../../core/log';
 import { DeletedTaskIssueSidecarService } from '../../issue/two-way-sync/deleted-task-issue-sidecar.service';
 import { TODAY_TAG } from '../../tag/tag.const';
 import { isValidSplitTime } from '../../../util/is-valid-split-time';
-import { getRepeatDueWithTime } from './get-repeat-due-with-time.util';
+import {
+  getLogicalDayOfTimestamp,
+  getRepeatDueWithTime,
+  getTimedRepeatInstanceDay,
+} from './get-repeat-due-with-time.util';
 import { dateStrToUtcDate } from '../../../util/date-str-to-utc-date';
 import { getRepeatDeadlineDay } from './get-repeat-deadline-day.util';
 import { TaskTimeSyncService } from '../../tasks/task-time-sync.service';
@@ -225,6 +229,9 @@ export class TaskRepeatCleanupEffects {
               );
               const todayStr = this._dateService.todayStr();
               const startOfNextDayDiffMs = this._dateService.getStartOfNextDayDiffMs();
+              const now = Date.now();
+              // Timed repeats use a wall-clock boundary for both day keys.
+              const timedTodayStr = getLogicalDayOfTimestamp(now, startOfNextDayDiffMs);
 
               // Group parent tasks.
               // - Default configs: key by (repeatCfgId, creation day). Two
@@ -266,7 +273,6 @@ export class TaskRepeatCleanupEffects {
                 }
 
                 const cfg = cfgById.get(tasks[0].repeatCfgId as string);
-                const isSkipOverdueGroup = !!cfg?.skipOverdue;
 
                 // Sort by raw creation timestamp descending — true newest first.
                 // (Same-day strings are tied, so sorting by ms picks an
@@ -300,17 +306,24 @@ export class TaskRepeatCleanupEffects {
                   // subtask templates (title/timeEstimate/notes).
                   // Subtask *progress* (completion / timeSpent) is caught
                   // upstream by hasSubtaskProgress before this gate runs.
-                  if (isSkipOverdueGroup) {
-                    // logical day, so a late-night instance (#3378) keys to the
-                    // day it was created for
-                    const dueStr = task.dueWithTime
-                      ? getDbDateStr(task.dueWithTime - startOfNextDayDiffMs)
+                  if (cfg?.skipOverdue) {
+                    const { dueWithTime } = task;
+                    // A skipped clock time can be moved past the boundary but
+                    // still belong to yesterday. It is not overdue until it passes.
+                    if (dueWithTime && dueWithTime >= now) {
+                      continue;
+                    }
+                    const dueStr = dueWithTime
+                      ? getTimedRepeatInstanceDay(
+                          dueWithTime,
+                          cfg.startTime,
+                          startOfNextDayDiffMs,
+                        )
                       : (task.dueDay ?? null);
-                    if (!dueStr || dueStr >= todayStr) {
+                    if (!dueStr || dueStr >= (dueWithTime ? timedTodayStr : todayStr)) {
                       continue;
                     }
                     if (
-                      !cfg ||
                       !_isUnmodifiedSkipOverdueInstance(
                         task,
                         cfg,
